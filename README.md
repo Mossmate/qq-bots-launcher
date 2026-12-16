@@ -137,12 +137,6 @@ qq-bots-launcher/
 
 Android 端目前完成了编译构建和 APK 元数据检查，尚未包含自动化 UI 测试。
 
-## 已知限制
-
-- GitHub 等公开发布时，建议把 `release/` 里的压缩包和 APK 放到 Releases，不要把包含签名密钥的文件和本地数据目录提交进仓库。
-- 从源码直接构建的 release 包默认未签名，正式分发前需要用自己的密钥签名；调试包使用 Android 调试证书，适合本地安装测试。
-- Gradle Wrapper 使用 Gradle 官方下载地址和 SHA-256 校验，在部分网络环境下可能下载超时。
-
 ## 许可
 
 本项目代码使用 MIT License，详见 [LICENSE](LICENSE)。
