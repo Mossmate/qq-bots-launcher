@@ -1,0 +1,48 @@
+# Python / tests
+__pycache__/
+*.py[cod]
+.pytest_cache/
+pytest-of-*/
+.venv/
+.build/
+*.log
+
+# Local packaging and release artifacts
+dist/
+release/
+*.zip
+*.apk
+*.aab
+*.exe
+*.dll
+*.pyd
+!desktop/resources/bin/uv.exe
+
+# Runtime data and local configuration
+data/
+components/
+desktop/data/
+desktop/resources/data/
+*.pem
+*.key
+*.cer
+
+# Signing material
+*.jks
+*.p12
+*.keystore
+*keystore*.txt
+signing/
+
+# Android / IDE
+android/.gradle/
+android/.kotlin/
+android/build/
+android/app/build/
+android/app/release/
+android/local.properties
+android/.idea/
+android/*.iml
+.idea/
+*.iml
+.DS_Store

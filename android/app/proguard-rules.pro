@@ -1,0 +1,5 @@
+-dontwarn org.bouncycastle.**
+-dontwarn org.conscrypt.**
+-dontwarn org.openjsse.**
+-dontwarn org.codehaus.mojo.animal_sniffer.**
+-keepattributes Signature,InnerClasses,EnclosingMethod
