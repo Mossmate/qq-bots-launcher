@@ -57,7 +57,9 @@ from .common import (
 from .theme import THEME_LABELS
 
 
-SNOWLUMA_RELEASES = "https://github.com/SnowLuma/SnowLuma/releases"
+# SnowLuma 的官方 Release 页面已经不可访问。这里固定到社区归档页，
+# 避免按钮随着一个已经不存在的上游地址失效。
+SNOWLUMA_RELEASES = "https://github.com/TomyJan/SnowLuma/releases/tag/v2.4.2"
 
 
 # ----------------------------------------------------------------------
@@ -170,6 +172,8 @@ STATE_TEXT = {
     "running": ("运行中", "success"),
     "stopped": ("已停止", "neutral"),
     "starting": ("正在启动", "warning"),
+    "stopping": ("正在停止", "warning"),
+    "restarting": ("正在重启", "warning"),
     "external": ("外部启动", "info"),
     "port_conflict": ("端口被占用", "warning"),
     "not_installed": ("未安装", "neutral"),
@@ -195,6 +199,9 @@ class ServicesPage(BasePage):
         self._busy = False
         self._refreshing = False
         self._refresh_pending = False
+        # Action currently in flight for each service, used to show transitions
+        # such as "正在启动" until the next real snapshot arrives.
+        self._pending_actions: dict[str, str] = {}
         self._cards: dict[str, dict[str, Any]] = {}
 
         top = QHBoxLayout()
@@ -335,7 +342,8 @@ class ServicesPage(BasePage):
         if card_widgets is None:
             return
         state = str(snapshot.get("state") or "stopped")
-        label, tone = STATE_TEXT.get(state, (state, "neutral"))
+        display_state = self._display_state(kind, state)
+        label, tone = STATE_TEXT.get(display_state, (display_state, "neutral"))
         card_widgets["badge"].set_state(label, tone)
 
         pid = snapshot.get("pid")
@@ -392,6 +400,22 @@ class ServicesPage(BasePage):
         card_widgets["login"].setEnabled(not busy and installed)
         card_widgets["log"].setEnabled(not busy)
 
+    def _display_state(self, kind: str, actual: str) -> str:
+        """Overlay an in-flight action on the last observed service state."""
+        pending = self._pending_actions.get(kind)
+        if not pending:
+            return actual
+        # Real problems must stay visible instead of being masked by a spinner.
+        if actual in ("port_conflict", "not_installed", "needs_import", "error"):
+            return actual
+        if pending == "start":
+            return actual if actual in ("running", "external") else "starting"
+        if pending == "stop":
+            return actual if actual == "stopped" else "stopping"
+        if pending == "restart":
+            return "restarting" if actual != "external" else "external"
+        return actual
+
     def _set_busy(self, busy: bool) -> None:
         self._busy = busy
         self.start_all_button.setEnabled(not busy)
@@ -403,14 +427,18 @@ class ServicesPage(BasePage):
         if self._busy:
             return
         self.alert.clear()
+        self._pending_actions[kind] = action
         self._set_busy(True)
         label = {"start": "正在启动", "stop": "正在停止", "restart": "正在重启"}.get(action, "正在操作")
+        title = "AstrBot" if kind == "astrbot" else "SnowLuma"
+        self._notice(f"{title} {label}…", "info")
         self.state.log(f"{label} {kind}。")
 
         def work(progress):
             return self.state.service_action(kind, action, allow_external=allow_external)
 
         def done(result):
+            self._pending_actions.pop(kind, None)
             self._set_busy(False)
             title = result.get("title") if isinstance(result, dict) else kind
             verb = {"start": "已经启动。", "stop": "已经停止。", "restart": "已经重新启动。"}.get(action, "操作完成。")
@@ -418,6 +446,7 @@ class ServicesPage(BasePage):
             self.refresh()
 
         def failed(exc):
+            self._pending_actions.pop(kind, None)
             self._set_busy(False)
             if isinstance(exc, ExternalProcessError) and not allow_external and action != "start":
                 title = "AstrBot" if kind == "astrbot" else "SnowLuma"
@@ -441,12 +470,17 @@ class ServicesPage(BasePage):
         if self._busy:
             return
         self.alert.clear()
+        for kind in ("astrbot", "snowluma"):
+            self._pending_actions[kind] = action
         self._set_busy(True)
+        label = {"start": "正在启动", "stop": "正在停止", "restart": "正在重启"}.get(action, "正在操作")
+        self._notice(f"所选服务{label}…", "info")
 
         def work(progress):
             return self.state.all_services(action, allow_external=allow_external, progress=progress)
 
         def done(result):
+            self._pending_actions.clear()
             self._set_busy(False)
             errors = result.get("errors") or []
             if errors:
@@ -458,6 +492,7 @@ class ServicesPage(BasePage):
             self.refresh()
 
         def failed(exc):
+            self._pending_actions.clear()
             self._set_busy(False)
             if isinstance(exc, ExternalProcessError) and not allow_external:
                 if ask_confirm(
@@ -499,8 +534,9 @@ class ServicesPage(BasePage):
         self.refresh()
 
     def tick(self) -> None:
-        if not self._busy:
-            self.refresh()
+        # Keep polling during actions so services can show their transitional
+        # states (for example "正在启动" while AstrBot is still booting).
+        self.refresh()
 
 
 # ----------------------------------------------------------------------
@@ -637,6 +673,7 @@ class SetupPage(BasePage):
         row.setSpacing(8)
         row.addStretch(1)
         self.download_button = button("打开下载页", "SecondaryButton")
+        self.download_button.setToolTip("打开社区归档的 SnowLuma v2.4.2 下载页（非官方）")
         self.download_button.clicked.connect(self._open_snowluma_download)
         self.import_snowluma_button = button("检测并导入", "PrimaryButton")
         self.import_snowluma_button.clicked.connect(self._import_snowluma)

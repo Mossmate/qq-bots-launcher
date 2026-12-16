@@ -406,7 +406,9 @@ class LoginInfoDialog(QDialog):
         layout.addLayout(options)
 
         actions = QHBoxLayout()
-        actions.addWidget(button("打开面板", "SecondaryButton")).clicked.connect(self._open_panel)
+        panel_button = button("打开面板", "SecondaryButton")
+        panel_button.clicked.connect(self._open_panel)
+        actions.addWidget(panel_button)
         self.edit_button = button("填写登录信息", "SecondaryButton")
         self.edit_button.clicked.connect(self._edit)
         actions.addWidget(self.edit_button)
