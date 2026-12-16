@@ -25,16 +25,6 @@ QQ Bots Launcher 由 Windows 桌面端和 Android 客户端组成。桌面端负
 
 ![使用指南页面](docs/screenshots/guide-light.png)
 
-## 没有包含的内容
-
-这个版本解决的是“把 AstrBot 和 SnowLuma 装好并运行起来”，不是又一个完整的机器人内容管理后台。
-
-- 不再提供 AstrBot 人格、插件配置和原始 JSON 编辑页面，也不提供 SnowLuma 的账号配置页面。模型、人格、插件和 QQ 账号相关内容继续在它们自己的面板里修改。
-- 没有 ComfyUI 的安装、启动和配置功能。
-- SnowLuma 的许可协议要求由用户自己下载、解压并首次启动。因此桌面端不会替用户下载、解压或勾选同意协议，只负责识别已经准备好的目录，后续启动和 OneBot 连接由程序处理。
-- 不提供 QQ 登录页面。QQ 账号登录仍在 SnowLuma 面板中完成。
-- 不展示、不打包 AstrBot 的模型配置和会话内容。连接配置只修改 OneBot 和面板监听相关字段，其他设置原样保留。
-
 ## 运行环境
 
 - Windows 10 / 11 64 位。
