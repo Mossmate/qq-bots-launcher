@@ -110,7 +110,7 @@ qq-bots-launcher/
 ├─ android/                      Android 客户端（Kotlin + Jetpack Compose）
 ├─ shared/                       桌面端与手机端共用的指南和应用图标
 ├─ docs/                         截图和架构说明
-└─ release/                      本地打包好的成品与校验和（不提交到 Git）
+└─ release/                      本地打包好的成品与校验和
 ```
 
 ## 安全设计
