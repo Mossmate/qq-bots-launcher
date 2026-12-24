@@ -40,6 +40,13 @@ from .winstartup import set_autostart as _write_autostart
 ProgressCallback = Callable[[str, int | None], None]
 
 
+def _same_path(first: str | Path, second: str | Path) -> bool:
+    try:
+        return Path(first).expanduser().resolve() == Path(second).expanduser().resolve()
+    except OSError:
+        return Path(first) == Path(second)
+
+
 def _lan_candidates() -> list[str]:
     found: list[str] = []
 
@@ -549,37 +556,98 @@ class AppState:
             self.log("已导入 AstrBot 目录。")
             return result
 
-    def prepare_snowluma(
-        self,
-        directory: str | Path,
-        terms_confirmed: bool,
-        panel_username: str | None = None,
-        panel_password: str | None = None,
-    ) -> dict[str, Any]:
-        if not terms_confirmed:
-            raise LauncherError("请先亲自完成 SnowLuma 的首次启动并同意其许可协议。")
+    def select_snowluma_directory(self, directory: str | Path) -> dict[str, Any]:
+        """Remember a selected SnowLuma folder after checking its essential files.
+
+        First-run paperwork is detected later in ``snowluma_setup_info``; this
+        method only settles which folder belongs to the launcher.
+        """
         with self._operation_lock:
-            current = self.services.snapshot_one("snowluma")
-            if current["state"] in ("running", "starting", "external"):
-                raise ServiceError("请先停止当前的 SnowLuma，再切换安装目录。")
-            result = inspect_snowluma(Path(directory))
+            info = inspect_snowluma(Path(directory))
             old_dir = str(self.store.get("snowluma_dir", ""))
-            same_dir = Path(old_dir) == Path(result["root"])
-            self.store.update_settings(
-                {"snowluma_dir": result["root"], "snowluma_terms_confirmed": True}
-            )
-            username = (panel_username or "").strip()
-            password = (panel_password or "").strip()
-            if username and password:
-                self.store.set_secret("snowluma_admin_username", username)
-                self.store.set_secret("snowluma_admin_password", password)
-            elif not same_dir:
+            if not _same_path(old_dir, info["root"]):
+                self.store.update_settings(
+                    {"snowluma_dir": info["root"], "snowluma_terms_confirmed": False}
+                )
                 self.store.delete_secrets(
                     "snowluma_admin_username", "snowluma_admin_password"
                 )
+                self.refresh_redactor()
+                self.log("已选择 SnowLuma 程序目录。")
+            info["error"] = ""
+            return info
+
+    def snowluma_setup_info(self) -> dict[str, Any]:
+        raw = str(self.store.get("snowluma_dir", "")).strip()
+        empty: dict[str, Any] = {
+            "root": raw,
+            "version": "",
+            "installed": False,
+            "config_dir": "",
+            "log_dir": "",
+            "latest_log": "",
+            "consent_given": False,
+            "must_change_password": None,
+            "setup_complete": False,
+            "config_initialized": False,
+            "onebot_config": False,
+            "error": "",
+        }
+        if not raw:
+            empty["error"] = "还没有选择 SnowLuma 文件夹。"
+            return empty
+        try:
+            info = inspect_snowluma(Path(raw))
+        except (LauncherError, OSError, ValueError) as exc:
+            empty["error"] = self._safe_error(exc, "读取 SnowLuma 目录失败。")
+            return empty
+        info["error"] = ""
+        return info
+
+    def start_snowluma_setup(self) -> dict[str, Any]:
+        """Launch SnowLuma for its first-run pages without accepting its terms."""
+        with self._operation_lock:
+            setup = self.snowluma_setup_info()
+            if not setup.get("installed"):
+                raise InstallError(
+                    setup.get("error") or "还没有找到完整的 SnowLuma 程序目录。"
+                )
+            current = self.services.snapshot_one("snowluma")
+            if current["state"] in ("running", "external"):
+                return current
+            self.log("正在以首次设置模式启动 SnowLuma。")
+            return self.services.start("snowluma", setup_mode=True)
+
+    def complete_snowluma_setup(self) -> dict[str, Any]:
+        """Record SnowLuma's own first-run consent/password result.
+
+        This only reads SnowLuma's config files, so it is safe while SnowLuma is
+        still running.  The old manager used to reject that case and left users
+        guessing what was wrong.
+        """
+        with self._operation_lock:
+            raw = str(self.store.get("snowluma_dir", "")).strip()
+            if not raw:
+                raise InstallError("还没有选择 SnowLuma 文件夹，请先点“选择解压目录”。")
+            info = inspect_snowluma(Path(raw))
+            if not info.get("consent_given"):
+                raise InstallError(
+                    "还没有检测到 SnowLuma 的许可协议确认。请先启动 SnowLuma，在打开的网页里同意协议。"
+                )
+            if info.get("must_change_password") is True:
+                raise InstallError(
+                    "SnowLuma 还在要求修改初始密码，请先在它的网页里改好密码。"
+                )
+            if not info.get("setup_complete"):
+                raise InstallError(
+                    "还没有检测到完整的 SnowLuma 首次设置结果，请稍等几秒再刷新。"
+                )
+            self.store.update_settings(
+                {"snowluma_dir": info["root"], "snowluma_terms_confirmed": True}
+            )
             self.refresh_redactor()
-            self.log("已导入 SnowLuma 目录。")
-            return result
+            self.log("SnowLuma 的首次设置已完成，已登记为准备就绪。")
+            return info
 
     # ------------------------------------------------------------------
     # connection between the services
@@ -610,6 +678,7 @@ class AppState:
         return {
             "astrbot": astrbot,
             "snowluma": snowluma,
+            "snowluma_setup": self.snowluma_setup_info(),
             "connection": connection,
             "astrbot_credentials": self.credentials_available("astrbot"),
             "snowluma_credentials": self.credentials_available("snowluma"),
@@ -626,7 +695,13 @@ class AppState:
             if not self.services.is_installed("snowluma"):
                 raise LauncherError("还没有导入 SnowLuma，请先按向导完成准备。")
             if not self.store.get("snowluma_terms_confirmed", False):
-                raise LauncherError("还没有确认 SnowLuma 的准备状态，请先在安装与配置页完成。")
+                raise LauncherError(
+                    "SnowLuma 还没有完成首次设置。请先在“安装与配置”里选中它的文件夹，再点“完成并导入”。"
+                )
+            if not self.connector.snowluma_config_available():
+                raise LauncherError(
+                    "SnowLuma 还没有可用的 OneBot 连接配置。请先启动 SnowLuma，在它的面板里登录 QQ 并保存连接设置，再回来点“完成连接配置”。"
+                )
             snapshots = {item["id"]: item for item in self.services.snapshot()}
             for kind in ("astrbot", "snowluma"):
                 state = snapshots[kind]["state"]

@@ -76,7 +76,8 @@ class BasePage(QWidget):
 
         outer = QVBoxLayout(self)
         outer.setContentsMargins(0, 0, 0, 0)
-        scroll = QScrollArea()
+        self.scroll = QScrollArea()
+        scroll = self.scroll
         scroll.setWidgetResizable(True)
         scroll.setFrameShape(QFrame.Shape.NoFrame)
         scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
@@ -103,9 +104,11 @@ class BasePage(QWidget):
     def _show_error(self, exc: BaseException, prefix: str = "") -> None:
         text = self.state.redactor.redact(str(exc).strip()) or "操作没有完成，请稍后再试。"
         self.alert.show_text(f"{prefix}{text}", "danger")
+        self.scroll.verticalScrollBar().setValue(0)
 
     def _notice(self, text: str, tone: str = "success") -> None:
         self.alert.show_text(text, tone)
+        self.scroll.verticalScrollBar().setValue(0)
 
     def notify(self, text: str, tone: str = "success") -> None:
         """Called by the window for background work that started outside the page."""
@@ -556,6 +559,9 @@ class SetupPage(BasePage):
         self._refresh_pending = False
         self._cancel_event: threading.Event | None = None
         self._progress_kind = ""
+        self._snowluma_setup: dict[str, Any] = {}
+        self._snowluma_state = ""
+        self._auto_web_opened = False
 
         self._build_progress()
         self._build_astrbot_card()
@@ -642,19 +648,21 @@ class SetupPage(BasePage):
         self.snowluma_badge = self._step_header(layout, "2", "准备 SnowLuma")
         layout.addWidget(
             body_label(
-                "SnowLuma 的许可协议要求由你自己下载、解压并首次启动。你做完这一步，程序再接手检测和连接配置。"
+                "SnowLuma 的许可协议要你自己在它的网页里同意，启动器不会替你接受。跟着下面几步做，第一次设置完就能点“完成并导入”。"
             )
         )
         manual = body_label(
-            "1. 点“打开下载页”，下载 Windows 完整版压缩包。\n"
-            "2. 解压到一个方便找到的文件夹，建议放在程序旁边的 components/snowluma。\n"
-            "3. 双击文件夹里的 launcher.bat，按提示完成协议确认和首次启动，再关掉窗口。\n"
-            "4. 回到这里选那个文件夹，勾选确认项，再点“检测并导入”。"
+            "1. 点“打开下载页”，下载 Windows 完整版压缩包，解压到一个好找的文件夹，建议放在程序旁边的 components/snowluma。\n"
+            "2. 回来点“选择解压目录”，选中那个文件夹。\n"
+            "3. 点“启动 SnowLuma 并打开网页”。如果 SnowLuma 已经在运行，启动器会自动打开它的网页。\n"
+            "4. 在打开的 SnowLuma 网页里同意协议，用初始密码登录并按提示改好密码。\n"
+            "5. 回到这里，等徽标变成“待导入”，再点“完成并导入”。"
         )
         manual.setTextFormat(Qt.TextFormat.PlainText)
         layout.addWidget(manual)
         self.snowluma_dir_edit = self._line_edit()
-        self.snowluma_dir_edit.setPlaceholderText("解压后的 SnowLuma 文件夹")
+        self.snowluma_dir_edit.setReadOnly(True)
+        self.snowluma_dir_edit.setPlaceholderText("点右边按钮选择解压后的 SnowLuma 文件夹")
         self.choose_snowluma_button = button("选择解压目录", "SecondaryButton")
         self.choose_snowluma_button.clicked.connect(self._choose_snowluma_dir)
         layout.addWidget(
@@ -663,23 +671,47 @@ class SetupPage(BasePage):
                 self._directory_row(self.snowluma_dir_edit, self.choose_snowluma_button),
             )
         )
-        self.terms_check = QCheckBox("我已经启动过 SnowLuma 并同意许可协议")
-        self.terms_check.toggled.connect(self._terms_toggled)
-        layout.addWidget(self.terms_check)
+        self.snowluma_password_hint = InlineNotice()
+        self.snowluma_password_hint.show_text(
+            "初始密码不在启动器里。如果是自己双击 launcher.bat 启动的，看 SnowLuma 的黑色启动窗口，"
+            "里面会写 Initial WebUI Credentials 和一行密码（用户名通常是 admin）。"
+            "如果是从启动器启动的、没有黑色窗口，就点“打开日志文件夹”，打开最新的 snowluma-日期.log 搜同样的英文。"
+            "第一次登录后 SnowLuma 会要求改密码，改完初始密码就失效了。",
+            "info",
+        )
+        layout.addWidget(self.snowluma_password_hint)
         self.snowluma_hint = hint_label("")
         self.snowluma_hint.setTextFormat(Qt.TextFormat.PlainText)
         layout.addWidget(self.snowluma_hint)
-        row = QHBoxLayout()
-        row.setSpacing(8)
-        row.addStretch(1)
+        tools = QHBoxLayout()
+        tools.setSpacing(8)
         self.download_button = button("打开下载页", "SecondaryButton")
         self.download_button.setToolTip("打开社区归档的 SnowLuma v2.4.2 下载页（非官方）")
         self.download_button.clicked.connect(self._open_snowluma_download)
-        self.import_snowluma_button = button("检测并导入", "PrimaryButton")
+        self.snowluma_log_button = button("打开日志文件夹", "SecondaryButton")
+        self.snowluma_log_button.setToolTip("打开 SnowLuma 的日志文件夹，初始密码通常写在这里的最新日志中")
+        self.snowluma_log_button.clicked.connect(self._open_snowluma_logs)
+        self.snowluma_log_button.setEnabled(False)
+        tools.addWidget(self.download_button)
+        tools.addWidget(self.snowluma_log_button)
+        tools.addStretch(1)
+        self.snowluma_start_button = button("启动 SnowLuma 并打开网页", "SecondaryButton")
+        self.snowluma_start_button.clicked.connect(self._snowluma_open_or_start)
+        self.snowluma_start_button.setEnabled(False)
+        tools.addWidget(self.snowluma_start_button)
+        layout.addLayout(tools)
+        row = QHBoxLayout()
+        row.addStretch(1)
+        self.import_snowluma_button = button("完成并导入", "PrimaryButton")
+        self.import_snowluma_button.setToolTip("在 SnowLuma 网页里完成协议确认并改好密码后，才能点这里")
+        self.import_snowluma_button.setEnabled(False)
         self.import_snowluma_button.clicked.connect(self._import_snowluma)
-        row.addWidget(self.download_button)
         row.addWidget(self.import_snowluma_button)
         layout.addLayout(row)
+        self.snowluma_help_hint = hint_label(
+            "如果实在不会操作，请向你的AI Agent寻求帮助。"
+        )
+        layout.addWidget(self.snowluma_help_hint)
         self.body_layout.addWidget(frame)
 
     def _build_connection_card(self) -> None:
@@ -687,7 +719,9 @@ class SetupPage(BasePage):
         self.connection_badge = self._step_header(layout, "3", "完成连接配置")
         layout.addWidget(
             body_label(
-                "确认 AstrBot 的 OneBot 接入和 SnowLuma 的连接指向彼此。写配置前会先停掉正在运行的服务，完成后自动重新启动。"
+                "确认 AstrBot 的 OneBot 接入和 SnowLuma 的连接指向彼此。第一次连接前，要先在 SnowLuma 的面板里登录 QQ 并保存连接设置；"
+                "之后回到这里点一下，启动器会给这个 QQ 账号补上连向 AstrBot 的设置。"
+                "SnowLuma 还没运行时，先到“启动管理”里启动它。写配置前会先停掉正在运行的服务，完成后自动重新启动。"
             )
         )
         self.connection_detail = hint_label("")
@@ -709,7 +743,6 @@ class SetupPage(BasePage):
         self._set_path_text(self.astrbot_dir_edit, str(store.get("astrbot_dir", "")))
         self.astrbot_port_edit.setText(str(store.get("astrbot_port", 6185)))
         self._set_path_text(self.snowluma_dir_edit, str(store.get("snowluma_dir", "")))
-        self.terms_check.setChecked(bool(store.get("snowluma_terms_confirmed", False)))
         self.connection_hint.setText(
             f"OneBot 接入端口是 {store.get('onebot_port', 6199)}，可以在“设置”里修改。"
         )
@@ -719,7 +752,6 @@ class SetupPage(BasePage):
         self._set_path_text(self.astrbot_dir_edit, str(store.get("astrbot_dir", "")))
         self.astrbot_port_edit.setText(str(store.get("astrbot_port", 6185)))
         self._set_path_text(self.snowluma_dir_edit, str(store.get("snowluma_dir", "")))
-        self.terms_check.setChecked(bool(store.get("snowluma_terms_confirmed", False)))
 
     def _choose_astrbot_dir(self) -> None:
         selected = self._pick_directory("选择 AstrBot 安装目录", self.astrbot_dir_edit.text())
@@ -728,8 +760,17 @@ class SetupPage(BasePage):
 
     def _choose_snowluma_dir(self) -> None:
         selected = self._pick_directory("选择 SnowLuma 解压目录", self.snowluma_dir_edit.text())
-        if selected:
-            self._set_path_text(self.snowluma_dir_edit, selected)
+        if not selected:
+            return
+        try:
+            info = self.state.select_snowluma_directory(selected)
+        except Exception as exc:
+            self._show_error(exc)
+            return
+        self._set_path_text(self.snowluma_dir_edit, str(info.get("root") or selected))
+        self._auto_web_opened = False
+        self._notice("已选择 SnowLuma 文件夹。接着按第 3 步启动它，完成网页里的首次设置。", "info")
+        self.refresh()
 
     def _open_snowluma_download(self) -> None:
         if not open_url(SNOWLUMA_RELEASES):
@@ -738,19 +779,12 @@ class SetupPage(BasePage):
                 "warning",
             )
 
-    def _terms_toggled(self, checked: bool) -> None:
-        # The store is only updated by a successful import.  The page-level
-        # checkbox is just the user's attestation for this operation.
-        self.refresh()
-
     # ------------------------------------------------------------------
     def _set_busy(self, busy: bool, cancellable: bool = False, label: str = "") -> None:
         self._busy = busy
         editable = (
             self.astrbot_dir_edit,
             self.astrbot_port_edit,
-            self.snowluma_dir_edit,
-            self.terms_check,
         )
         for widget in editable:
             widget.setEnabled(not busy)
@@ -760,6 +794,8 @@ class SetupPage(BasePage):
             self.import_astrbot_button,
             self.choose_snowluma_button,
             self.download_button,
+            self.snowluma_log_button,
+            self.snowluma_start_button,
             self.import_snowluma_button,
             self.connect_button,
         ):
@@ -908,45 +944,83 @@ class SetupPage(BasePage):
 
         self.window.run_task(work, on_success=done, on_error=failed)
 
+    def _snowluma_is_running(self) -> bool:
+        return self._snowluma_state in ("running", "starting", "external")
+
+    def _open_snowluma_web(self, *, auto: bool = False) -> bool:
+        url = self.state.service_panel_url("snowluma")
+        if open_url(url):
+            return True
+        if auto:
+            self._notice(
+                "SnowLuma 已经启动，但没能自动打开浏览器。请手动打开 " + url,
+                "warning",
+            )
+        else:
+            self._notice("打不开浏览器，请手动在浏览器里输入：" + url, "warning")
+        return False
+
+    def _open_snowluma_logs(self) -> None:
+        log_dir = str((self._snowluma_setup or {}).get("log_dir") or "")
+        if not log_dir or not Path(log_dir).is_dir():
+            self._notice("还没有 SnowLuma 的日志。先按第 3 步启动一次 SnowLuma。", "warning")
+            return
+        if not open_path(log_dir):
+            self._notice("打不开资源管理器。日志文件夹在：" + log_dir, "warning")
+
+    def _snowluma_open_or_start(self) -> None:
+        if self._busy:
+            return
+        self.alert.clear()
+        if self._snowluma_is_running():
+            self._auto_web_opened = True
+            self._open_snowluma_web()
+            return
+        self._set_busy(True, label="正在启动 SnowLuma，启动后会在浏览器里打开它的网页…")
+
+        def work(progress):
+            return self.state.start_snowluma_setup()
+
+        def done(snapshot):
+            self._set_busy(False)
+            self._snowluma_state = str(snapshot.get("state") or "") if isinstance(snapshot, dict) else ""
+            self._auto_web_opened = True
+            self._open_snowluma_web()
+            self.refresh()
+
+        def failed(exc):
+            self._set_busy(False)
+            self._show_error(exc)
+            self.refresh()
+
+        self.window.run_task(work, on_success=done, on_error=failed)
+
     def _import_snowluma(self) -> None:
         if self._busy:
             return
         self.alert.clear()
-        if not self.terms_check.isChecked():
+        setup = self._snowluma_setup or {}
+        if not setup.get("installed"):
             self._notice(
-                "请先完成 SnowLuma 的首次启动并同意它的许可协议，再把上面的确认项勾上。",
+                setup.get("error") or "请先点“选择解压目录”，选中解压后的 SnowLuma 文件夹。",
                 "warning",
             )
             return
-        directory = self._pick_directory("选择 SnowLuma 解压目录", self.snowluma_dir_edit.text())
-        if not directory:
+        if not setup.get("setup_complete"):
+            self._notice(
+                "SnowLuma 的首次设置还没有完成。请在它的网页里同意协议、改好密码，再回来看看。",
+                "warning",
+            )
             return
-        current = self.state.panel_credentials("snowluma")
-        username, password, choice = ask_credentials(
-            self,
-            "导入 SnowLuma",
-            "如果想把 SnowLuma 面板的登录信息也保存在这里，可以填上账号和密码。默认管理员通常是 admin，初始密码可以在它的启动日志里找到。暂时不填就点“跳过”。",
-            username=current.get("username") or "admin",
-            allow_skip=True,
-        )
-        if choice == "cancel":
-            return
-        save_credentials = choice == "save"
-
-        self._set_busy(True, label="正在检查 SnowLuma 目录…")
+        self._set_busy(True, label="正在检查 SnowLuma 的首次设置…")
 
         def work(progress):
-            return self.state.prepare_snowluma(
-                directory,
-                True,
-                username if save_credentials else None,
-                password if save_credentials else None,
-            )
+            return self.state.complete_snowluma_setup()
 
         def done(result):
             self._set_busy(False)
             self._refresh_fields_after_install()
-            self._notice("SnowLuma 已经导入。接下来完成连接配置。")
+            self._notice("SnowLuma 已就绪。接下来可以点“完成连接配置”。")
             self.refresh()
 
         def failed(exc):
@@ -1051,21 +1125,70 @@ class SetupPage(BasePage):
         if self.astrbot_hint.text() != astrbot_text:
             self.astrbot_hint.setText(astrbot_text)
 
-        self._set_snow_badge(self.snowluma_badge, snowluma)
+        snow_setup = overview.get("snowluma_setup") or {}
+        self._snowluma_setup = snow_setup
+        self._snowluma_state = str(snowluma.get("state") or "")
+        self._set_snow_badge(self.snowluma_badge, snowluma, snow_setup)
+        snow_state = self._snowluma_state
+        snow_running = snow_state in ("running", "external")
+        snow_installed = bool(snowluma.get("installed"))
+        snow_ready = bool(snowluma.get("ready"))
+        setup_complete = bool(snow_setup.get("setup_complete"))
         hints = []
-        if snowluma.get("installed"):
+        if snow_installed:
             hints.append(
                 f"程序目录：{self.state.store.get('snowluma_dir', '')}  ·  面板端口 {snowluma.get('port', '')}"
             )
-            if not snowluma.get("ready"):
-                hints.append("程序已经找到，但还差一次“我已经启动过 SnowLuma 并同意许可协议”的确认。")
-            elif not overview.get("snowluma_credentials"):
-                hints.append("登录信息还没有保存。需要时可以在“启动管理”的 SnowLuma 卡片上点“登录信息”补上。")
+            if snow_ready:
+                hints.append("SnowLuma 已经准备好，可以在“启动管理”里启动或停止。")
+                if not overview.get("snowluma_credentials"):
+                    hints.append("登录信息还没有保存。需要时可以在“启动管理”的 SnowLuma 卡片上点“登录信息”补上。")
+            elif snow_running:
+                hints.append(
+                    "SnowLuma 正在运行。浏览器应该已经打开它的网页；如果没打开，点“打开 SnowLuma 网页”。"
+                )
+            elif snow_state == "starting":
+                hints.append("SnowLuma 正在启动，启动后会自动打开它的网页。")
+            elif setup_complete:
+                hints.append("SnowLuma 的首次设置已经完成。点“完成并导入”，状态就会变成“准备就绪”。")
+            elif snow_setup.get("consent_given") and snow_setup.get("must_change_password") is True:
+                hints.append("协议已经确认。请在 SnowLuma 网页里把初始密码改掉，改好后再回来刷新。")
+            elif snow_setup.get("consent_given"):
+                hints.append("协议已经确认。请稍等 SnowLuma 把设置写完，或者回到网页继续完成首次设置。")
+            elif snow_setup.get("config_initialized"):
+                hints.append("SnowLuma 已经启动过，但网页里的协议确认还没有完成。点“打开 SnowLuma 网页”继续。")
+            else:
+                hints.append("SnowLuma 还没完成首次设置。点“启动 SnowLuma 并打开网页”，按里面的提示走完。")
         else:
-            hints.append("还没有导入 SnowLuma。先按上面的步骤下载、启动一次，再回来选择目录。")
+            error = str(snow_setup.get("error") or "").strip()
+            if error:
+                hints.append(error + " 请点“选择解压目录”选中解压后的文件夹。")
+            else:
+                hints.append("还没有选择 SnowLuma 文件夹。先按上面的步骤下载、解压，再点“选择解压目录”。")
         snowluma_text = "\n".join(hints)
         if self.snowluma_hint.text() != snowluma_text:
             self.snowluma_hint.setText(snowluma_text)
+
+        busy = self._busy
+        if snow_installed and not snow_ready:
+            self.snowluma_start_button.setText(
+                "打开 SnowLuma 网页" if snow_running else "启动 SnowLuma 并打开网页"
+            )
+            self.snowluma_start_button.setEnabled(not busy)
+        else:
+            self.snowluma_start_button.setEnabled(False)
+        self.snowluma_start_button.setVisible(not snow_ready)
+        self.import_snowluma_button.setVisible(not snow_ready)
+        self.import_snowluma_button.setEnabled(not busy and snow_installed and setup_complete)
+        self.snowluma_log_button.setEnabled(not busy and snow_installed)
+        self.choose_snowluma_button.setEnabled(not busy)
+        self.download_button.setEnabled(not busy)
+
+        if snow_installed and not snow_ready and snow_running and not self._auto_web_opened and not busy:
+            self._auto_web_opened = True
+            self._open_snowluma_web(auto=True)
+        elif not (snow_installed and not snow_ready and snow_running):
+            self._auto_web_opened = False
 
         configured = bool(connection.get("configured"))
         if configured:
@@ -1096,20 +1219,40 @@ class SetupPage(BasePage):
         else:
             badge.set_state("未安装", "neutral")
 
-    def _set_snow_badge(self, badge: StatusBadge, snapshot: dict[str, Any]) -> None:
+    def _set_snow_badge(
+        self,
+        badge: StatusBadge,
+        snapshot: dict[str, Any],
+        setup: dict[str, Any],
+    ) -> None:
         state = snapshot.get("state")
-        if state in ("running", "starting"):
-            badge.set_state("运行中", "success")
-        elif snapshot.get("installed") and snapshot.get("ready"):
+        installed = bool(snapshot.get("installed"))
+        if not installed:
+            if setup.get("error") and setup.get("root"):
+                badge.set_state("目录无效", "warning")
+            else:
+                badge.set_state("未导入", "neutral")
+            return
+        if snapshot.get("ready"):
             badge.set_state("准备就绪", "success")
         elif state == "port_conflict":
             badge.set_state("端口被占用", "warning")
-        elif snapshot.get("installed"):
-            badge.set_state("待确认", "warning")
         elif state == "error":
             badge.set_state("状态异常", "danger")
+        elif setup.get("setup_complete"):
+            badge.set_state("待导入", "warning")
+        elif state in ("running", "external"):
+            badge.set_state("首次设置中", "info")
+        elif state == "starting":
+            badge.set_state("启动中", "warning")
+        elif setup.get("consent_given") and setup.get("must_change_password") is True:
+            badge.set_state("还需改密码", "warning")
+        elif setup.get("consent_given"):
+            badge.set_state("正在保存设置", "warning")
+        elif setup.get("config_initialized"):
+            badge.set_state("还需同意协议", "warning")
         else:
-            badge.set_state("未导入", "neutral")
+            badge.set_state("还需首次设置", "warning")
 
     def on_show(self) -> None:
         self.refresh()
@@ -1234,7 +1377,7 @@ class MobilePage(BasePage):
         self._set_path_text(self.apk_edit, str(store.get("apk_path", "")))
 
     def _choose_apk(self) -> None:
-        start = self.apk_edit.text().strip() or str(self.state.paths.app_dir)
+        start = self.apk_edit.text().strip() or str(self.state.paths.home)
         filename, _ = QFileDialog.getOpenFileName(
             self, "选择手机安装包", start, "Android 安装包 (*.apk)"
         )

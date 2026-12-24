@@ -148,7 +148,9 @@ class ServiceManager:
             return self.is_installed(kind) and bool(self.store.get("snowluma_terms_confirmed", False))
         return self.is_installed(kind)
 
-    def _build_command(self, kind: str) -> tuple[list[str], dict[str, str], Path]:
+    def _build_command(
+        self, kind: str, *, setup_mode: bool = False
+    ) -> tuple[list[str], dict[str, str], Path]:
         if kind == "astrbot":
             executable = self.astrbot_executable()
             if executable is None:
@@ -163,17 +165,23 @@ class ServiceManager:
             files = self.snowluma_files()
             if files is None:
                 raise ServiceError("没有找到 SnowLuma 的 node.exe 或 index.mjs，请检查程序目录。")
-            if not self.store.get("snowluma_terms_confirmed", False):
-                raise ServiceError("请先在“安装与配置”里完成 SnowLuma 的准备确认。")
+            if not setup_mode and not self.store.get("snowluma_terms_confirmed", False):
+                raise ServiceError("请先在“安装与配置”里完成 SnowLuma 的首次设置。")
             node, script = files
             root = self.root("snowluma")
             tmp_dir = self.paths.runtime / "snowluma-tmp"
             tmp_dir.mkdir(parents=True, exist_ok=True)
             env = os.environ.copy()
+            # Setup mode opens SnowLuma before its paperwork is recorded.  The
+            # user must accept the licence in SnowLuma's own page; never make
+            # that decision for them through inherited environment variables.
+            env.pop("SNOWLUMA_ACCEPT_EULA", None)
+            env.pop("SNOWLUMA_ACCEPT_PRIVACY", None)
+            if not setup_mode:
+                env["SNOWLUMA_ACCEPT_EULA"] = "1"
+                env["SNOWLUMA_ACCEPT_PRIVACY"] = "1"
             env.update(
                 {
-                    "SNOWLUMA_ACCEPT_EULA": "1",
-                    "SNOWLUMA_ACCEPT_PRIVACY": "1",
                     "SNOWLUMA_UPDATE_CHECK": "0",
                     "SNOWLUMA_WEBUI_PORT": str(self.port("snowluma")),
                     "TMP": str(tmp_dir),
@@ -378,14 +386,20 @@ class ServiceManager:
             time.sleep(0.25)
         return not port_open(port)
 
-    def start(self, kind: str) -> dict[str, Any]:
+    def start(self, kind: str, *, setup_mode: bool = False) -> dict[str, Any]:
         if kind not in SERVICE_TITLES:
             raise ServiceError("未知的服务。")
+        if setup_mode and kind != "snowluma":
+            raise ServiceError("只有 SnowLuma 支持首次设置启动。")
         with self._locks[kind]:
             if not self.is_installed(kind):
                 raise ServiceError(f"{SERVICE_TITLES[kind]} 尚未安装。")
-            if kind == "snowluma" and not self.store.get("snowluma_terms_confirmed", False):
-                raise ServiceError("请先在“安装与配置”里完成 SnowLuma 的准备确认。")
+            if (
+                kind == "snowluma"
+                and not setup_mode
+                and not self.store.get("snowluma_terms_confirmed", False)
+            ):
+                raise ServiceError("请先在“安装与配置”里完成 SnowLuma 的首次设置。")
             port = self.port(kind)
             proc = self._owned_alive(kind)
             if proc is not None:
@@ -398,9 +412,10 @@ class ServiceManager:
                 if kind_state == "external":
                     return self._raise_already_running(kind)
                 raise ServiceError(f"端口 {port} 被其他程序占用，无法启动 {SERVICE_TITLES[kind]}。")
-            self._logs[kind].append(f"准备启动 {SERVICE_TITLES[kind]}。")
+            label = f"{SERVICE_TITLES[kind]}（首次设置）" if setup_mode else SERVICE_TITLES[kind]
+            self._logs[kind].append(f"准备启动 {label}。")
             try:
-                command, env, cwd = self._build_command(kind)
+                command, env, cwd = self._build_command(kind, setup_mode=setup_mode)
             except ServiceError:
                 raise
             if not cwd.exists():

@@ -508,7 +508,24 @@ class AstrBotInstaller:
         }
 
 
+def _snowluma_config_json(path: Path) -> dict[str, Any]:
+    """Read an optional SnowLuma config file, returning an empty dict on failure."""
+    try:
+        if not path.is_file():
+            return {}
+        data, _ = read_json_object(path)
+        return data if isinstance(data, dict) else {}
+    except (OSError, JsonFileError):
+        return {}
+
+
 def inspect_snowluma(root_dir: Path) -> dict[str, Any]:
+    """Inspect an extracted SnowLuma folder without changing or launching it.
+
+    The first-run paperwork lives in SnowLuma's own ``config`` directory.  In
+    particular a OneBot connection file is only created after the user signs in
+    to QQ, so its absence must not be treated as "SnowLuma is not installed".
+    """
     root = Path(root_dir).expanduser().resolve()
     if not root.is_dir():
         raise InstallError("没有找到 SnowLuma 目录，请检查选择的路径。")
@@ -517,8 +534,26 @@ def inspect_snowluma(root_dir: Path) -> dict[str, Any]:
     if not node.is_file() or not script.is_file():
         raise InstallError("这个目录里没有完整的 SnowLuma，请确认解压的是 Windows 完整版。")
     config_dir = root / "config"
-    if not (config_dir / "onebot.json").is_file():
-        raise InstallError("SnowLuma 还没有完成首次启动，请先按向导运行一次。")
+    consent = _snowluma_config_json(config_dir / "consent.json")
+    webui = _snowluma_config_json(config_dir / "webui.json")
+    consent_given = bool(
+        str(consent.get("version", "")).strip() and str(consent.get("acceptedAt", "")).strip()
+    )
+    raw_change = webui.get("mustChangePassword")
+    must_change_password: bool | None = raw_change if isinstance(raw_change, bool) else None
+    setup_complete = consent_given and must_change_password is False
+    log_dir = root / "logs"
+    latest_log = ""
+    if log_dir.is_dir():
+        candidates: list[tuple[float, str]] = []
+        try:
+            for path in log_dir.glob("*.log"):
+                if path.is_file():
+                    candidates.append((path.stat().st_mtime, str(path)))
+        except OSError:
+            candidates = []
+        if candidates:
+            latest_log = max(candidates)[1]
     version = ""
     for name in ("package.json", "release.json"):
         path = root / name
@@ -532,4 +567,16 @@ def inspect_snowluma(root_dir: Path) -> dict[str, Any]:
                 break
         except JsonFileError:
             continue
-    return {"root": str(root), "version": version}
+    return {
+        "root": str(root),
+        "version": version,
+        "installed": True,
+        "config_dir": str(config_dir),
+        "log_dir": str(log_dir),
+        "latest_log": latest_log,
+        "consent_given": consent_given,
+        "must_change_password": must_change_password,
+        "setup_complete": setup_complete,
+        "config_initialized": config_dir.is_dir(),
+        "onebot_config": (config_dir / "onebot.json").is_file(),
+    }

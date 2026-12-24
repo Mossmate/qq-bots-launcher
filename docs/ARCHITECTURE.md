@@ -15,7 +15,7 @@
 | `app_state.py` | 协调设置、服务、安装、连接配置、手机服务、配对和主题。界面与本地接口都调用这一层。 |
 | `store.py` | 读写启动器自己的设置文件，并把密码类数据交给 DPAPI 加密保存。 |
 | `security.py` | DPAPI 封装、随机凭据、TLS 证书生成与证书指纹计算。 |
-| `installer.py` | 用 uv 安装托管的 Python 3.12，在隔离目录安装固定版本 AstrBot；识别已有的 AstrBot 和 SnowLuma 目录。 |
+| `installer.py` | 用 uv 安装托管的 Python 3.12，在隔离目录安装固定版本 AstrBot；识别已有的 AstrBot 和 SnowLuma 目录，读取 SnowLuma 自己记录的协议确认和改密状态。 |
 | `connector.py` | 生成 OneBot 凭据，把 AstrBot 的 `aiocqhttp` 接入和 SnowLuma 的 WebSocket 客户端配置对应起来。写文件前停服务，失败时回滚。 |
 | `services.py` | 启动子进程、健康检查、端口占用判断、PID/内存/运行时长和日志尾部。区分自己启动的进程和外部进程。 |
 | `pairing.py` / `devices.py` | 一次性配对会话、二维码内容解析与生成、设备 token 校验、设备撤销。 |
@@ -48,12 +48,22 @@
 
 安装过程可以取消。未完成的目录会由安装器清理。
 
+### SnowLuma 首次设置
+
+SnowLuma 的协议确认不能由启动器代做，所以这里只做检测和引导，不下载、不解压、也不会替用户勾选同意。
+
+- `inspect_snowluma` 检查目录里的 `node.exe` 和 `index.mjs`，再读取 SnowLuma 自己写入的 `config/consent.json` 与 `config/webui.json`。它不要求 `config/onebot.json` 存在：这个文件通常要等用户在 SnowLuma 面板里登录 QQ 后才生成。
+- 根据这两个配置，首次设置分成“还没有同意协议”“已经同意但还需要改密码”“首次设置完成但尚未导入”“准备就绪”几个阶段。用户在启动器外面启动 SnowLuma 并完成一部分设置后，页面刷新也能读到最新结果。
+- “启动 SnowLuma 并打开网页”用 `services.start("snowluma", setup_mode=True)` 启动。这个模式不会设置或继承 `SNOWLUMA_ACCEPT_EULA`、`SNOWLUMA_ACCEPT_PRIVACY`，协议只能在 SnowLuma 网页里由用户自己同意；普通启动仍要求启动器已确认协议。
+- 如果检测到 SnowLuma 正在外部运行且尚未准备就绪，页面会在本次运行中打开一次它的网页。日志只在用户点击“打开日志文件夹”时由系统文件管理器打开，程序本身不读取日志内容。
+- “完成并导入”只读取上述配置，不停止 SnowLuma，也不修改它。SnowLuma 停在运行中时同样可以导入。
+
 ### 连接配置
 
 连接配置只做一件小事：让 AstrBot 等得到 SnowLuma 的消息，让 SnowLuma 知道该把消息送到哪里。
 
 - AstrBot 的 `data/cmd_config.json` 中，找到或新增 type 为 `aiocqhttp` 的平台接入，设置回环监听、6199 端口和一个随机 token。
-- SnowLuma 的 `config/onebot.json` 以及各账号的 `onebot_<uin>.json` 覆盖文件中，找到或新增指向 AstrBot 的 WebSocket 客户端，使用同一个地址和 token。
+- SnowLuma 的 `config/onebot.json`、各账号的 `onebot_<uin>.json` 快照和覆盖文件中，找到或新增指向 AstrBot 的 WebSocket 客户端，使用同一个地址和 token。账号快照在没有全局文件时也会被处理；状态检测按 SnowLuma 的规则，优先看每个账号自己的快照。这个配置通常要在 SnowLuma 面板里登录 QQ 后才生成；缺少时连接配置会先提示这一步，而不会先停掉服务再报错。
 - 写入前如果服务正在运行，程序先停掉服务；外部启动的进程需要用户确认。写入前保存旧内容，失败时恢复并重新启动原服务。成功后再启动服务。
 
 ### 手机连接
@@ -99,14 +109,15 @@
 
 ## 测试范围
 
-`desktop/tests/` 中的 33 个测试覆盖：
+`desktop/tests/` 中的 40 个测试覆盖：
 
 - 推送式配对码、二维码和一次性设备 token；
 - AstrBot 依赖软件源的镜像优先和官方回退顺序；
 - DPAPI 存储和 TLS 证书指纹；
 - 错误信息与日志脱敏；
 - 请求限速；
-- 连接配置写入、回滚和 Overlay 文件处理；
+- SnowLuma 首次设置阶段检测、不依赖 onebot.json 的识别、目录切换、运行中的只读导入和 setup mode 启动参数；
+- 连接配置写入、回滚，以及账号级快照（无全局 `onebot.json`）和 Overlay 文件处理；
 - HTTPS 服务认证、接口权限和错误码。
 
 Android 端在本地构建出 debug 包和未签名的 release 包，并用 `aapt` 检查了包名、权限、SDK 版本、导出 activity 和备份/明文流量设置；没有可用的真机或模拟器，因此未做设备端自动化测试。

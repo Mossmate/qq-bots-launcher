@@ -185,3 +185,73 @@ def test_missing_inputs_raise_clear_errors(tmp_path) -> None:
     _write_json(astrbot / "data" / "cmd_config.json", {"platform": []})
     with pytest.raises(LauncherError, match="SnowLuma"):
         manager.configure()
+
+
+def test_configure_uses_per_account_snapshot_without_global_file(tmp_path) -> None:
+    """SnowLuma 2.4.2 may store only onebot_<QQ>.json with mode=snapshot.
+
+    Such a file replaces the global onebot.json, so the launcher must patch the
+    account file itself instead of waiting for a global file that never appears.
+    """
+    store, astrbot, snowluma = _paths_and_store(tmp_path, 6204)
+    token = "existing-token-for-snapshot-123456"
+    astrbot_file = astrbot / "data" / "cmd_config.json"
+    _write_json(
+        astrbot_file,
+        {
+            "platform": [
+                {
+                    "id": "default",
+                    "type": "aiocqhttp",
+                    "enable": True,
+                    "ws_reverse_host": "0.0.0.0",
+                    "ws_reverse_port": 6199,
+                    "ws_reverse_token": token,
+                }
+            ]
+        },
+    )
+    account_file = snowluma / "config" / "onebot_10001.json"
+    _write_json(
+        account_file,
+        {
+            "mode": "snapshot",
+            "networks": {
+                "httpServers": [{"name": "http-default"}],
+                "httpClients": [],
+                "wsServers": [{"name": "ws-default"}],
+                "wsClients": [],
+            },
+            "statusCommand": {"enabled": True, "swallow": False, "cooldownSeconds": 5, "trigger": "#sl"},
+            "historySync": {"enabled": False},
+            "notifications": {"channelIds": []},
+        },
+    )
+
+    manager = ConnectionManager(store)
+    assert manager.snowluma_config_available() is True
+    result = manager.configure()
+    assert result == {"port": 6204, "changed_files": 2, "created_astrbot_adapter": False}
+    assert not (snowluma / "config" / "onebot.json").exists()
+
+    written = json.loads(account_file.read_text(encoding="utf-8"))
+    assert written["mode"] == "snapshot"
+    assert written["statusCommand"]["trigger"] == "#sl"
+    client = written["networks"]["wsClients"][0]
+    assert client["url"] == "ws://127.0.0.1:6204/ws"
+    assert client["accessToken"] == token
+    assert client["role"] == "Universal"
+    assert client["messageFormat"] == "array"
+    assert client["reportSelfMessage"] is False
+    assert client["reconnectIntervalMs"] == 5000
+    assert client["enabled"] is True
+    assert manager.status()["configured"] is True
+
+    broken = json.loads(account_file.read_text(encoding="utf-8"))
+    broken["networks"]["wsClients"][0]["accessToken"] = "wrong-token"
+    _write_json(account_file, broken)
+    broken_status = manager.status()
+    assert broken_status["configured"] is False
+    assert "完成连接配置" in broken_status["details"]
+    assert manager.configure()["changed_files"] == 1
+    assert manager.status()["configured"] is True

@@ -8,6 +8,7 @@ rollback copy kept in memory.  Everything else is left untouched.
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -19,6 +20,7 @@ from .security import random_token
 
 CLIENT_NAME = "qqbl-astrbot"
 LOCAL_HOSTS = {"127.0.0.1", "localhost", "::1"}
+SNOWLUMA_ACCOUNT_FILE = re.compile(r"onebot_\d+\.json")
 
 
 @dataclass
@@ -42,6 +44,28 @@ class ConnectionManager:
 
     def snowluma_config_dir(self) -> Path:
         return Path(str(self.store.get("snowluma_dir", ""))) / "config"
+
+    @staticmethod
+    def _snowluma_account_paths(config_dir: Path) -> list[Path]:
+        if not config_dir.is_dir():
+            return []
+        return [
+            path
+            for path in sorted(config_dir.glob("onebot_*.json"))
+            if path.is_file() and SNOWLUMA_ACCOUNT_FILE.fullmatch(path.name)
+        ]
+
+    def snowluma_config_available(self) -> bool:
+        """Whether SnowLuma has any OneBot config the launcher can update.
+
+        SnowLuma writes either a shared onebot.json or per-account files named
+        onebot_<QQ>.json.  The latter are canonical (mode "snapshot") once the
+        user has logged in to a QQ account and saved the connection.
+        """
+        config_dir = self.snowluma_config_dir()
+        if (config_dir / "onebot.json").is_file():
+            return True
+        return bool(self._snowluma_account_paths(config_dir))
 
     # ------------------------------------------------------------------
     @staticmethod
@@ -171,6 +195,23 @@ class ConnectionManager:
             suffix += 1
         return f"{CLIENT_NAME}-{suffix}"
 
+    def _clients_ready(self, data: dict[str, Any], port: int, token: str) -> bool:
+        networks = data.get("networks")
+        if not isinstance(networks, dict):
+            return False
+        clients = networks.get("wsClients")
+        if not isinstance(clients, list):
+            return False
+        expected_url = f"ws://127.0.0.1:{int(port)}/ws"
+        return any(
+            isinstance(item, dict)
+            and item.get("url") == expected_url
+            and item.get("accessToken") == token
+            and item.get("role") in ("Universal", "universal")
+            and item.get("enabled", True) is not False
+            for item in clients
+        )
+
     def _upsert_ws_client(
         self,
         clients: list[Any],
@@ -204,41 +245,49 @@ class ConnectionManager:
         config_dir = root / "config"
         if not config_dir.is_dir():
             raise LauncherError("没有找到 SnowLuma 的 config 目录，请先完成它的首轮启动。")
-        global_path = config_dir / "onebot.json"
-        data, bom = self._read(global_path, " SnowLuma 连接配置")
         import copy
 
-        original = data
-        data = copy.deepcopy(data)
-        networks = self._dict_field(data, "networks", "SnowLuma 配置", create=True)
-        clients = self._list_field(networks, "wsClients", "SnowLuma 配置")
-        self._upsert_ws_client(clients, port, token)
-        plans = [_PlannedWrite(global_path, data, bom, original)]
+        plans: list[_PlannedWrite] = []
+        global_path = config_dir / "onebot.json"
+        if global_path.is_file():
+            data, bom = self._read(global_path, " SnowLuma 连接配置")
+            patched = copy.deepcopy(data)
+            networks = self._dict_field(patched, "networks", "SnowLuma 配置", create=True)
+            clients = self._list_field(networks, "wsClients", "SnowLuma 配置")
+            self._upsert_ws_client(clients, port, token)
+            plans.append(_PlannedWrite(global_path, patched, bom, data))
 
-        for PathGlob in sorted(config_dir.glob("onebot_*.json")):
-            if not PathGlob.is_file():
-                continue
+        for account_path in self._snowluma_account_paths(config_dir):
             try:
-                overlay, overlay_bom = read_json_object(PathGlob)
+                data, bom = read_json_object(account_path)
             except JsonFileError:
-                # Another program may be writing right now; do not touch a file
-                # that is not a readable JSON object.
+                # SnowLuma may be writing this file right now.  Leave corrupt or
+                # half-written account files alone instead of destroying them.
                 continue
-            if overlay.get("mode") != "overlay":
+            mode = data.get("mode")
+            if mode not in ("snapshot", "overlay"):
                 continue
-            overlay_networks = overlay.get("networks")
-            if not isinstance(overlay_networks, dict):
-                continue
-            overlay_clients = overlay_networks.get("wsClients")
-            if not isinstance(overlay_clients, list):
-                continue
-            import copy as _copy
+            patched = copy.deepcopy(data)
+            if mode == "overlay":
+                networks = patched.get("networks")
+                if not isinstance(networks, dict):
+                    continue
+                clients = networks.get("wsClients")
+                if not isinstance(clients, list):
+                    continue
+            else:
+                # A canonical snapshot replaces onebot.json for that account,
+                # so the client has to live inside this file.
+                networks = self._dict_field(patched, "networks", "SnowLuma 配置", create=True)
+                clients = self._list_field(networks, "wsClients", "SnowLuma 配置")
+            self._upsert_ws_client(clients, port, token)
+            plans.append(_PlannedWrite(account_path, patched, bom, data))
 
-            original_overlay = overlay
-            overlay = _copy.deepcopy(overlay)
-            overlay_networks = overlay["networks"]
-            self._upsert_ws_client(overlay_networks["wsClients"], port, token)
-            plans.append(_PlannedWrite(PathGlob, overlay, overlay_bom, original_overlay))
+        if not plans:
+            raise LauncherError(
+                "SnowLuma 还没有可用的 OneBot 连接配置。请先启动 SnowLuma，"
+                "在它的面板里登录 QQ 并保存连接设置，再回来点“完成连接配置”。"
+            )
         return plans
 
     # ------------------------------------------------------------------
@@ -325,62 +374,54 @@ class ConnectionManager:
             result["details"] = "AstrBot 的 OneBot 接入还没有配好"
             return result
 
-        root = Path(str(self.store.get("snowluma_dir", "")))
-        config_dir = root / "config"
+        config_dir = self.snowluma_config_dir()
         global_path = config_dir / "onebot.json"
-        if not global_path.is_file():
-            result["details"] = "还没有可配置的 SnowLuma"
-            return result
-        try:
-            global_data, _ = read_json_object(global_path)
-        except JsonFileError:
-            result["details"] = "SnowLuma 配置尚不可读"
-            return result
-        networks = global_data.get("networks")
-        clients = networks.get("wsClients") if isinstance(networks, dict) else None
-        if not isinstance(clients, list):
-            result["details"] = "SnowLuma 尚未写入连接客户端"
-            return result
-        matched = [
-            item
-            for item in clients
-            if isinstance(item, dict)
-            and (item.get("name") == CLIENT_NAME or self._ws_url_matches(item.get("url"), port))
-        ]
-        snow_ok = bool(
-            matched
-            and any(
-                item.get("url") == f"ws://127.0.0.1:{port}/ws"
-                and item.get("accessToken") == token
-                and item.get("role") in ("Universal", "universal")
-                and item.get("enabled", True) is not False
-                for item in matched
+        account_paths = self._snowluma_account_paths(config_dir)
+        has_global = global_path.is_file()
+        if not has_global and not account_paths:
+            result["details"] = (
+                "SnowLuma 还没有可用的 OneBot 连接配置。先启动 SnowLuma，"
+                "在它的面板里登录 QQ 并保存连接设置，再点“完成连接配置”。"
             )
-        )
-        if not snow_ok:
-            result["details"] = "SnowLuma 的连接客户端还没有配好"
             return result
-        for overlay_path in sorted(config_dir.glob("onebot_*.json")):
+
+        checked_any = False
+        if has_global:
             try:
-                overlay, _ = read_json_object(overlay_path)
+                global_data, _ = read_json_object(global_path)
+            except JsonFileError:
+                result["details"] = "SnowLuma 配置尚不可读"
+                return result
+            checked_any = True
+            if not self._clients_ready(global_data, port, token):
+                result["details"] = "SnowLuma 的全局连接配置还没有连向 AstrBot。点“完成连接配置”会自动补上。"
+                return result
+
+        for account_path in account_paths:
+            try:
+                account_data, _ = read_json_object(account_path)
             except JsonFileError:
                 continue
-            if overlay.get("mode") != "overlay":
+            mode = account_data.get("mode")
+            if mode not in ("snapshot", "overlay"):
                 continue
-            onet = overlay.get("networks")
-            if not isinstance(onet, dict) or not isinstance(onet.get("wsClients"), list):
-                continue
-            overlay_clients = onet["wsClients"]
-            overlay_match = any(
-                isinstance(item, dict)
-                and item.get("url") == f"ws://127.0.0.1:{port}/ws"
-                and item.get("accessToken") == token
-                for item in overlay_clients
-            )
-            if not overlay_match:
-                result["details"] = "某份账号配置还没有补齐连接，请再次执行“检测并完成配置”"
+            if mode == "overlay":
+                networks = account_data.get("networks")
+                if not isinstance(networks, dict):
+                    continue
+                clients = networks.get("wsClients")
+                if not isinstance(clients, list):
+                    # An overlay may leave wsClients to the global config.
+                    continue
+            checked_any = True
+            if not self._clients_ready(account_data, port, token):
+                result["details"] = "某个 SnowLuma 账号还没有连向 AstrBot。点“完成连接配置”会自动补上。"
                 return result
+
+        if not checked_any:
+            result["details"] = "SnowLuma 还没有可用的连接配置。先登录 QQ 并保存连接设置，再点“完成连接配置”。"
+            return result
         result["snowluma"] = True
-        result["configured"] = bool(astrbot_ok and snow_ok)
-        result["details"] = "连接已配置" if result["configured"] else "连接尚未完成"
+        result["configured"] = True
+        result["details"] = "连接已配置"
         return result
